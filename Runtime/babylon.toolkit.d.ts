@@ -7,7 +7,7 @@ declare namespace TOOLKIT {
     * @class SceneManager - All rights reserved (c) 2024 Mackey Kinard
     */
     class SceneManager {
-        /** Gets the toolkit framework version string (9.38.0 - R1) */
+        /** Gets the toolkit framework version string (9.38.101 - R1) */
         static get Version(): string;
         /** Gets the toolkit framework copyright notice */
         static get Copyright(): string;
@@ -17462,7 +17462,7 @@ declare namespace TOOLKIT {
     const FUSION_CONTROL_NOTICE: string;
     /** The game server's public description (GET /game-server/info). */
     interface GameServerInfo {
-        /** Always "Babylon Game Server". */
+        /** Always "Web Game Server". */
         serverName: string;
         /** The server package version. */
         serverVersion: string;
@@ -17472,7 +17472,7 @@ declare namespace TOOLKIT {
         transports: TOOLKIT.GameServerTransports;
         /** True when joins need an auth token. */
         authRequired: boolean;
-        /** True when players can sign in with Discord (Babylon Game Server discordSignIn). */
+        /** True when players can sign in with Discord (Web Game Server discordSignIn). */
         discordSignIn?: boolean;
         /**
          * True when the game named by the request's ?gameId= is a Private Demo on this server (multiplayer-game-id D6);
@@ -17761,7 +17761,7 @@ declare namespace TOOLKIT {
         /** A game id: lowercase ASCII letters and digits in runs joined by single dashes (multiplayer-game-id D1). */
         private static readonly GAME_ID_PATTERN;
         /**
-         * Checks a game id against the rule the Babylon Game Server applies (multiplayer-game-id D1): lowercase ASCII
+         * Checks a game id against the rule the Web Game Server applies (multiplayer-game-id D1): lowercase ASCII
          * letters and digits joined by single dashes, at most NETWORK_GAME_ID_MAX_LENGTH characters. Nothing is fixed up:
          * capitals, spaces, leading, trailing or doubled dashes, an empty string or a non-string are all invalid, so one
          * game can never split into two by a stray character.
@@ -24511,7 +24511,7 @@ declare namespace TOOLKIT {
         limit?: number;
     }
     /**
-     * Talks to the Babylon Game Server's leaderboard service over HTTP (game-server-leaderboards D7, D8). It needs no
+     * Talks to the Web Game Server's leaderboard service over HTTP (game-server-leaderboards D7, D8). It needs no
      * network session, so single-player screens use it too, and it never loads the Colyseus client. Submit at key
      * stages only (a match, round or level finish; the end of a multi-part run), one call per stage with every board that
      * stage updates. Failed submissions wait on the device and are sent, once, on a later call.
@@ -24927,6 +24927,498 @@ declare namespace TOOLKIT {
     }
 }
 declare namespace TOOLKIT {
+    /** What a product grants: an item with a quantity, or a subscription with a state and an expiry. */
+    type PaymentsProductKind = "item" | "subscription";
+    /**
+     * Why a call was refused. The server's reasons (wire contract) plus two the client answers by itself:
+     * `unavailableInActivity` (checkout inside a Discord Activity launch) and `popupBlocked` (the browser blocked the
+     * Pay Station window). `notOnPrivateDemoList` is the private-demo gate's reason, shared with leaderboards.
+     */
+    type PaymentsRefusalReason = "invalidRequest" | "authRequired" | "signInRequired" | "authRefused" | "gameIdRequired" | "productUnknown" | "banned" | "notOnPrivateDemoList" | "rateLimited" | "checkoutFailed" | "unavailableInActivity" | "popupBlocked";
+    /** One listed product as games see it: never its SKU, plan, quantity or price. */
+    interface PaymentsProduct {
+        /** The product's id, unique within its game. */
+        productId: string;
+        /** The name a shop shows. */
+        displayName: string;
+        /** Item or subscription. */
+        kind: TOOLKIT.PaymentsProductKind;
+    }
+    /** The answer to GET products: the game's listed products. */
+    interface PaymentsProductList {
+        /** The game the products belong to. */
+        gameId: string;
+        /** The listed products, in the server's order. */
+        products: TOOLKIT.PaymentsProduct[];
+    }
+    /** The answer to POST checkout: what opening Xsolla's Pay Station needs. */
+    interface PaymentsCheckout {
+        /** The server's pending-checkout id (matches the order the webhook grants). */
+        checkoutId: string;
+        /** Xsolla's payment token for this checkout; never log it. */
+        token: string;
+        /** True when the checkout runs in Xsolla's sandbox (no real money moves). */
+        sandbox: boolean;
+        /** The Pay Station address to open, with the token in it. */
+        payStationUrl: string;
+    }
+    /** An item the player owns, with how many. */
+    interface PaymentsItemEntitlement {
+        /** The product's id. */
+        productId: string;
+        /** How many the player owns (items stack). */
+        quantity: number;
+    }
+    /** A subscription's state as the server last recorded it. */
+    type PaymentsSubscriptionStatus = "active" | "canceled";
+    /** A subscription the player has or had. */
+    interface PaymentsSubscriptionEntitlement {
+        /** The product's id. */
+        productId: string;
+        /** The state Xsolla last reported. */
+        status: TOOLKIT.PaymentsSubscriptionStatus;
+        /** True while the subscription grants access (the server checks the expiry too). */
+        isActive: boolean;
+        /** ISO time the paid period ends, or null when it has none. */
+        expiresAt: string | null;
+    }
+    /** The answer to GET entitlements: what one player owns in one game. */
+    interface PaymentsEntitlements {
+        /** The player the server read. */
+        playerId: string;
+        /** The game the entitlements belong to. */
+        gameId: string;
+        /** Owned items with quantities. */
+        items: TOOLKIT.PaymentsItemEntitlement[];
+        /** Subscriptions with state and expiry. */
+        subscriptions: TOOLKIT.PaymentsSubscriptionEntitlement[];
+    }
+    /** The error body of a refused payments request. */
+    interface PaymentsErrorBody {
+        /** A human message. */
+        error: string;
+        /** The machine reason. */
+        reason: TOOLKIT.PaymentsRefusalReason;
+    }
+    /** A fetch function (globalThis.fetch fits; tests pass a stub). */
+    type PaymentsFetch = (url: string, init: RequestInit) => Promise<Response>;
+    /**
+     * The part of a social hub connection the client listens on: a Colyseus room joined to the server's social_hub fits
+     * (`room.onMessage(type, handler)` returns a function that removes the handler).
+     */
+    interface PaymentsHubConnection {
+        /**
+         * Registers a handler for one message type.
+         * @param type The message type ("payments:changed").
+         * @param handler Called with the message body.
+         * @returns A function that removes the handler, or anything else when the connection has none.
+         */
+        onMessage(type: string, handler: (body: unknown) => void): unknown;
+    }
+    /** How the Pay Station opens: a separate browser window, or a dimmed layer over the game holding Xsolla's page. */
+    type PaymentsPayStationMode = "popup" | "overlay";
+    /** What the Pay Station reported before it closed: a hint to re-read entitlements, never a grant. */
+    type PaymentsPayStationOutcome = "success" | "error" | "closed";
+    /** Options of openPayStation. */
+    interface PaymentsPayStationOptions {
+        /** Popup or overlay; default overlay (no popup blocker can stop it). */
+        mode?: TOOLKIT.PaymentsPayStationMode;
+    }
+    /** The answer of openPayStation once the Pay Station closed. */
+    interface PaymentsPayStationResult {
+        /** What the Pay Station reported last; "closed" when it reported nothing. */
+        outcome: TOOLKIT.PaymentsPayStationOutcome;
+    }
+    /** Called with the player's entitlements each time a read finds them changed. */
+    type PaymentsChangedListener = (entitlements: TOOLKIT.PaymentsEntitlements) => void;
+    /** Options of a PaymentsClient. */
+    interface PaymentsClientOptions {
+        /** The game's session server URL (ws://, wss://, http:// or https://), the same URL its network sessions use. */
+        serverUrl: string;
+        /**
+         * The game's id, the same one its network sessions send: lowercase letters and digits joined by single dashes,
+         * at most 64 characters. An invalid id is logged once with console.error and not sent. Default: none (the server
+         * answers gameIdRequired).
+         */
+        gameId?: string;
+        /** The player's server session token (a Discord sign-in token), or omitted until the player signs in. */
+        authToken?: string;
+        /** The fetch to use; default globalThis.fetch. */
+        fetchFunction?: TOOLKIT.PaymentsFetch;
+        /** Milliseconds before a request counts as not sent; default 8000. */
+        requestTimeoutMs?: number;
+        /** The game's social hub connection, so `payments:changed` notices trigger a re-read; setHubConnection changes it. */
+        hubConnection?: TOOLKIT.PaymentsHubConnection | null;
+    }
+    /**
+     * The result of a call: the answer's fields with status "ok", a refusal with its reason, or not sent (offline,
+     * timeout, rate limited, server error). Never thrown.
+     */
+    type PaymentsCallResult<Value> = ({
+        status: "ok";
+    } & Value) | {
+        status: "refused";
+        reason: TOOLKIT.PaymentsRefusalReason;
+        message: string;
+    } | {
+        status: "notSent";
+        message: string;
+    };
+    /**
+     * Talks to the Web Game Server's payments service over HTTP and opens Xsolla's Pay Station (xsolla-payments). The
+     * server owns ownership: the client lists products, starts a checkout, opens the Pay Station by URL (popup or
+     * overlay, never Xsolla's widget script) and reads entitlements. What the Pay Station reports is only a hint to
+     * re-read. Every call returns a typed result and never throws; nothing is queued or retried behind the player's
+     * back. Inside a Discord Activity launch checkout is refused (`unavailableInActivity`); reads still work there.
+     * @example
+     * const payments: TOOLKIT.PaymentsClient = new TOOLKIT.PaymentsClient({ serverUrl: "wss://game.example.com", gameId: "arena-game", authToken: token });
+     * payments.onChanged((entitlements: TOOLKIT.PaymentsEntitlements) => shop.refresh(entitlements));
+     * const checkout: TOOLKIT.PaymentsCallResult<TOOLKIT.PaymentsCheckout> = await payments.startCheckout("gold-pack");
+     * if (checkout.status === "ok") await payments.openPayStation(checkout, { mode: "overlay" });
+     */
+    class PaymentsClient {
+        /** Milliseconds before a request counts as not sent, when the options name none. */
+        static readonly DEFAULT_REQUEST_TIMEOUT_MS: number;
+        /** The server path every payments route sits under. */
+        static readonly API_PATH: string;
+        /** The social hub message the server sends after a grant or revoke. */
+        static readonly CHANGED_MESSAGE_TYPE: string;
+        /** Origins the Pay Station's messages are accepted from: https://xsolla.com and its subdomains. */
+        private static readonly PAY_STATION_ORIGIN_PATTERN;
+        /** Pay Station commands that report a paid order. */
+        private static readonly SUCCESS_COMMANDS;
+        /** Pay Station commands that report a failed payment. */
+        private static readonly ERROR_COMMANDS;
+        /** Pay Station commands that close it. */
+        private static readonly CLOSE_COMMANDS;
+        /** The query parameters a Discord Activity launch always carries. */
+        private static readonly ACTIVITY_LAUNCH_PARAMETERS;
+        /** Name of the popup window, so a second open reuses it. */
+        private static readonly POPUP_WINDOW_NAME;
+        /** Popup size and chrome. */
+        private static readonly POPUP_FEATURES;
+        /** Milliseconds between checks of whether the popup window was closed by the player. */
+        private static readonly POPUP_CLOSED_CHECK_MS;
+        /** Milliseconds of the overlay's enter and exit transitions. */
+        private static readonly OVERLAY_TRANSITION_MS;
+        /** Extra milliseconds after the exit transition before the overlay is removed even without a transitionend. */
+        private static readonly OVERLAY_REMOVE_GRACE_MS;
+        /** z-index of the overlay layer: above every game layer. */
+        private static readonly OVERLAY_Z_INDEX;
+        /** First HTTP status that is not a success. */
+        private static readonly HTTP_FIRST_FAILURE_STATUS;
+        /** HTTP status of a rate-limited request: not sent, never refused. */
+        private static readonly HTTP_TOO_MANY_REQUESTS;
+        /** First HTTP status of a server error: not sent, never refused. */
+        private static readonly HTTP_FIRST_SERVER_ERROR;
+        /** The query parameter that names the caller's game. */
+        private static readonly GAME_ID_PARAMETER;
+        /** Longest valid game id, in characters (TOOLKIT.NETWORK_GAME_ID_MAX_LENGTH in 09-NetworkProtocol.ts). */
+        private static readonly GAME_ID_MAX_LENGTH;
+        /** A game id: lowercase ASCII letters and digits in runs joined by single dashes (a private copy, see the file header). */
+        private static readonly GAME_ID_PATTERN;
+        /** Message of a call made where no fetch exists. */
+        private static readonly NO_FETCH_MESSAGE;
+        /** Message of a checkout refused inside a Discord Activity. */
+        private static readonly ACTIVITY_MESSAGE;
+        /** Message of a blocked popup. */
+        private static readonly POPUP_BLOCKED_MESSAGE;
+        /** Message of a Pay Station call made where there is no page. */
+        private static readonly NO_PAGE_MESSAGE;
+        /** The server's HTTP(S) address. */
+        private readonly endpoint;
+        /** The server session token, or an empty string to send none (setAuthToken changes it). */
+        private authToken;
+        /** The fetch from the options, or null for globalThis.fetch at call time. */
+        private readonly fetchFunction;
+        /** Milliseconds before a request counts as not sent. */
+        private readonly requestTimeoutMs;
+        /** The valid game id every request names, or an empty string to name none. */
+        private readonly clientGameId;
+        /** The last entitlements read, or null before the first successful read. */
+        private lastEntitlements;
+        /** The last read's comparable text, so listeners hear only changes. */
+        private lastEntitlementsText;
+        /** The onChanged listeners. */
+        private readonly changedListeners;
+        /** Removes the hub handler, or null when no hub connection is listened on. */
+        private removeHubHandler;
+        /** The Pay Station open now, or null. */
+        private payStationSession;
+        /**
+         * Creates a client for one game server. Nothing is sent until a method is called.
+         * @param options The server URL, game id, token, fetch, timeout and social hub connection.
+         */
+        constructor(options: TOOLKIT.PaymentsClientOptions);
+        /** The server's HTTP(S) address (ws:// → http://, wss:// → https://). */
+        get httpEndpoint(): string;
+        /** The game id every request names, or an empty string when the options gave none or an invalid one. */
+        get gameId(): string;
+        /** The last entitlements read, or null before the first successful read. */
+        get entitlements(): TOOLKIT.PaymentsEntitlements | null;
+        /** True while a Pay Station (popup or overlay) is open. */
+        get isPayStationOpen(): boolean;
+        /**
+         * The HTTP(S) address of a session server URL: ws:// maps to http://, wss:// to https://, anything else is kept.
+         * @param serverUrl The game's session server URL.
+         * @returns The HTTP(S) address.
+         */
+        static toHttpEndpoint(serverUrl: string): string;
+        /**
+         * Whether a page address is a Discord Activity launch: its query carries both `frame_id` and `instance_id`, the
+         * launch parameters Discord always adds (the same test the games use to detect an Activity).
+         * @param search The query string to test; default the page's `window.location.search` (none outside a page).
+         * @returns True inside an Activity launch. Never throws.
+         */
+        static isDiscordActivityLaunch(search?: string): boolean;
+        /**
+         * Changes the token every later request sends, for a game whose player signs in or out without a reload.
+         * @param token The new token; null or an empty string sends none.
+         */
+        setAuthToken(token: string | null): void;
+        /**
+         * Listens for `payments:changed` on the game's social hub connection (replacing any earlier one): each notice
+         * for this game triggers an entitlement read, and onChanged listeners hear the result. Without a hub the client
+         * re-reads when the Pay Station reports success or closes.
+         * @param connection The hub connection, or null to stop listening.
+         */
+        setHubConnection(connection: TOOLKIT.PaymentsHubConnection | null): void;
+        /**
+         * Adds a listener that hears the player's entitlements each time a read finds them changed (the first read
+         * counts as a change).
+         * @param listener Called with the new entitlements; an error it throws is logged and ignored.
+         * @returns A function that removes the listener.
+         */
+        onChanged(listener: TOOLKIT.PaymentsChangedListener): () => void;
+        /**
+         * Lists the game's listed products (GET products?gameId=).
+         * @returns The products, a refusal, or not sent. Never throws.
+         */
+        listProducts(): Promise<TOOLKIT.PaymentsCallResult<TOOLKIT.PaymentsProductList>>;
+        /**
+         * Starts a checkout for one product (POST checkout). Inside a Discord Activity launch it is refused with
+         * `unavailableInActivity` and nothing is sent. Never retried: a failed checkout is the player's to try again.
+         * @param productId The product to buy.
+         * @returns The checkout (token and Pay Station URL), a refusal, or not sent. Never throws.
+         */
+        startCheckout(productId: string): Promise<TOOLKIT.PaymentsCallResult<TOOLKIT.PaymentsCheckout>>;
+        /**
+         * Opens Xsolla's Pay Station for a checkout and resolves when it closes, with what it reported last. Its browser
+         * messages are accepted only from https://*.xsolla.com and are a hint: entitlements are re-read when it reports
+         * success and when it closes, and onChanged listeners hear any change. A Pay Station already open is closed
+         * first. Inside a Discord Activity launch it is refused (`unavailableInActivity`) and nothing opens; a blocked
+         * popup is refused (`popupBlocked`).
+         * @param checkout The answer of startCheckout (its payStationUrl is opened).
+         * @param options Popup or overlay (default overlay).
+         * @returns ok with the outcome once closed, a refusal, or not sent (no browser page). Never throws.
+         */
+        openPayStation(checkout: TOOLKIT.PaymentsCheckout, options?: TOOLKIT.PaymentsPayStationOptions): Promise<TOOLKIT.PaymentsCallResult<TOOLKIT.PaymentsPayStationResult>>;
+        /** Closes the open Pay Station, if any; its openPayStation call resolves with what it reported so far. */
+        closePayStation(): void;
+        /**
+         * Reads the player's entitlements in this game (GET entitlements?gameId=). A read that differs from the last one
+         * is kept and handed to the onChanged listeners. Works inside a Discord Activity too.
+         * @returns The entitlements, a refusal, or not sent. Never throws.
+         */
+        readEntitlements(): Promise<TOOLKIT.PaymentsCallResult<TOOLKIT.PaymentsEntitlements>>;
+        /**
+         * Whether the last read shows the product owned: an item with a quantity above zero, or an active subscription.
+         * @param productId The product.
+         * @returns True when owned; false before the first read.
+         */
+        isOwned(productId: string): boolean;
+        /**
+         * Whether the last read shows the subscription active and its paid period not yet over.
+         * @param productId The subscription product.
+         * @returns True when active; false before the first read, for an item, or once its expiry has passed.
+         */
+        isActive(productId: string): boolean;
+        /** Stops listening on the hub, closes an open Pay Station and drops every onChanged listener. */
+        dispose(): void;
+        /**
+         * Opens the Pay Station in a popup window and waits for it to close.
+         * @param payStationUrl The address to open.
+         * @returns The outcome once closed, or popupBlocked.
+         */
+        private openPopup;
+        /**
+         * Opens the Pay Station in a dimmed full-page overlay holding Xsolla's page and one close button. Enter and exit
+         * are CSS transitions; nothing runs per frame.
+         * @param payStationUrl The address the iframe loads.
+         * @returns The outcome once closed.
+         */
+        private openOverlay;
+        /**
+         * Starts listening for the Pay Station's messages (and, for a popup, for its window closing) and returns the
+         * promise its close resolves.
+         * @param closeView Closes the window or removes the overlay.
+         * @param isViewClosed For a popup, whether the player closed its window; null for the overlay.
+         * @returns The outcome once closed.
+         */
+        private startPayStationSession;
+        /**
+         * Handles one browser message while a Pay Station is open: only Xsolla's origins count; success and error are
+         * remembered (success also triggers a read), close finishes the session.
+         * @param session The open session.
+         * @param event The message.
+         */
+        private handlePayStationMessage;
+        /**
+         * Closes a session once: detaches its listeners, closes its view, resolves its call and re-reads entitlements.
+         * @param session The session.
+         */
+        private finishPayStation;
+        /**
+         * Handles a `payments:changed` hub notice: a notice for another game is ignored, any other triggers a read.
+         * @param body The notice body ({ gameId }).
+         */
+        private handleChangedNotice;
+        /** Removes the hub handler, if any. */
+        private detachHub;
+        /**
+         * Keeps a read and tells the listeners when it differs from the last one.
+         * @param entitlements The read.
+         */
+        private keepEntitlements;
+        /**
+         * Sends one request and sorts its answer: 2xx is ok, 429 and 5xx are not sent, any other 4xx is refused with the
+         * body's reason (invalidRequest when it has none). A network failure or timeout is not sent.
+         * @param method The HTTP method.
+         * @param path The route after API_PATH, with its query string.
+         * @param body The JSON body, or null for none.
+         * @returns The answer. Never throws.
+         */
+        private send;
+        /**
+         * A route with gameId=<id> added when the client has a game id.
+         * @param route The route after API_PATH.
+         * @returns The route with its query string.
+         */
+        private withGameIdQuery;
+        /**
+         * The full URL of a route.
+         * @param path The route after API_PATH, with its query string.
+         * @returns The URL.
+         */
+        private routeUrl;
+        /**
+         * The fetch options of a request: plain-object headers (JSON content type on bodies, the bearer token when one
+         * is set) and a timeout signal when the environment has one.
+         * @param method The HTTP method.
+         * @param body The JSON body, or null for none.
+         * @returns The options.
+         */
+        private requestInit;
+        /**
+         * A signal that aborts the request after requestTimeoutMs, when the environment has AbortSignal.timeout.
+         * @returns The signal, or null.
+         */
+        private timeoutSignal;
+        /**
+         * The dimmed full-page layer of the overlay, transparent until shown.
+         * @returns The layer.
+         */
+        private static createOverlayLayer;
+        /**
+         * The panel holding the Pay Station page and the close button, a little lowered until shown.
+         * @returns The panel.
+         */
+        private static createOverlayPanel;
+        /**
+         * The iframe that loads the Pay Station.
+         * @param payStationUrl The address it loads.
+         * @returns The iframe.
+         */
+        private static createOverlayFrame;
+        /**
+         * The overlay's one close button, top right over the Pay Station page.
+         * @returns The button.
+         */
+        private static createOverlayCloseButton;
+        /**
+         * Runs the overlay's enter transition: one layout read so the start values apply, then the end values.
+         * @param layer The dimmed layer.
+         * @param panel The panel.
+         */
+        private static showOverlay;
+        /**
+         * Runs the overlay's exit transition and removes it when the transition ends (or shortly after, if no
+         * transitionend arrives).
+         * @param layer The dimmed layer.
+         * @param panel The panel.
+         */
+        private static hideOverlay;
+        /**
+         * Whether a message origin is Xsolla's: https://xsolla.com or one of its subdomains.
+         * @param origin The message's origin.
+         * @returns True for an Xsolla origin.
+         */
+        private static isPayStationOrigin;
+        /**
+         * The command of a Pay Station message. Accepted shapes: an object or JSON text with `command`, `action` or
+         * `data.action`, or a bare command string.
+         * @param data The message's data.
+         * @returns The command, or null when the message carries none.
+         */
+        private static readPayStationCommand;
+        /**
+         * A read with its lists guaranteed to be arrays.
+         * @param answer The ok answer of GET entitlements.
+         * @returns The entitlements.
+         */
+        private static normalizeEntitlements;
+        /**
+         * The page's query string.
+         * @returns window.location.search, or an empty string outside a page.
+         */
+        private static pageSearch;
+        /**
+         * The options' game id when it is valid. An invalid one is logged once with console.error and dropped, because
+         * the client never throws.
+         * @param rawGameId The options' gameId, or undefined.
+         * @returns The game id, or an empty string when none was given or it is invalid.
+         */
+        private static acceptGameId;
+        /**
+         * globalThis.fetch, bound to the global object.
+         * @returns The fetch, or null when the environment has none.
+         */
+        private static globalFetch;
+        /**
+         * Reads a response's JSON body.
+         * @param response The response.
+         * @returns The parsed body, or null when it is empty or not JSON.
+         */
+        private static readBody;
+        /**
+         * Sorts an HTTP answer into ok, refused or not sent. An ok answer is its body's fields with status "ok".
+         * @param status The HTTP status.
+         * @param body The parsed body.
+         * @returns The call result.
+         */
+        private static sortAnswer;
+        /**
+         * A refused result.
+         * @param reason Why.
+         * @param message A human message.
+         * @returns The result.
+         */
+        private static refused;
+        /**
+         * A not-sent result for something thrown.
+         * @param error What was thrown.
+         * @returns The result.
+         */
+        private static notSent;
+        /**
+         * A one-line description of something thrown.
+         * @param error What was thrown.
+         * @returns Its message.
+         */
+        private static describeError;
+    }
+}
+declare namespace TOOLKIT {
     /**
      * A Simple Player driver (Optional)
      * Makes an exported racer prefab drivable by a person, with no race around it.
@@ -24943,8 +25435,22 @@ declare namespace TOOLKIT {
      * The road must be a collider tagged `Ground` on a layer the ground probe includes (Default is one).
      *
      * Keyboard: W / Up accelerate, S / Down brake and reverse, A / D or Left / Right steer, Space drift / hop / trick.
-     * While gliding, S / Down put the nose up and W / Up put it down.
-     * Gamepad: right trigger accelerate, left trigger or B brake, left stick steer (and glider pitch), A or RB drift.
+     * While gliding, I puts the nose up and K puts it down; W / Up keep accelerating and the brake does nothing.
+     * Gamepad: right trigger accelerate (on the ground and in the air), left trigger or B brake, left stick steer, A or RB
+     * drift. While gliding the left stick pitches airplane style: pulled back nose up, pushed forward nose down.
+     * These match BtMarioKartWeb's race controls (`RaceKeyBindings` / `RaceInput` / `GliderPitch`).
+     *
+     * Test-track options (Unity inspector):
+     *   - `cameraFollowRate` (default 3): how fast the chase camera turns after the kart, per second
+     *     (StandardKartCamera `followRate`).
+     *   - `antiGravityCameraFollowRate` (default 0): the follow rate while anti-gravity is latched; 0 keeps
+     *     `cameraFollowRate`, so the camera can follow a wall ride more tightly without changing the road.
+     *   - `respawnAtCheckpoints` (default true): when the scene has a `LapCheckPoints` root, a KartLapCounter is built on
+     *     the racer from its ordered children, and every checkpoint passed becomes the rescue point. `getLapCounter()`
+     *     returns it.
+     *   - `respawnAtLastGround` (default true): with no checkpoints, the rescue point follows the kart: every 0.5 s on
+     *     upright road, above 5 u/s and in no special state, it moves to the kart's pose lifted 1 unit, yaw only.
+     * With both respawn options off, a rescue always returns to the spawn pose. `getKart()` returns the driven kart.
      */
     class BasicKartController extends TOOLKIT.ScriptComponent {
         /** Registered class name, matched by the C# `[Babylon(Class=...)]` attribute. */
@@ -24975,6 +25481,10 @@ declare namespace TOOLKIT {
         private static readonly STEER_RIGHT_KEYS;
         /** Keys that drift, hop and trick. */
         private static readonly DRIFT_KEYS;
+        /** Keys that put the glider's nose up; read only while gliding. */
+        private static readonly GLIDER_NOSE_UP_KEYS;
+        /** Keys that put the glider's nose down; read only while gliding. */
+        private static readonly GLIDER_NOSE_DOWN_KEYS;
         /**
          * StandardKartController rig node names of Mario's full player rig (Assets/Prefabs/Racers/Mario.prefab), the same
          * names BtMarioKartWeb's `RACER_RIG_PROFILE.controller` passes.
@@ -24991,6 +25501,16 @@ declare namespace TOOLKIT {
         private static readonly VOICE_SOURCE_NAMES;
         /** Name of the node the chase camera component lives on. */
         private static readonly CHASE_RIG_NODE_NAME;
+        /** Name of the scene node whose ordered children are the track's checkpoints (as BtMarioKartWeb reads them). */
+        private static readonly CHECKPOINTS_ROOT_NAME;
+        /** Seconds between two safe-ground samples. */
+        private static readonly SAFE_GROUND_SAMPLE_SECONDS;
+        /** Lowest ground-normal `y` that counts as upright road (about 41 degrees of slope). */
+        private static readonly SAFE_GROUND_MIN_UP_Y;
+        /** Lowest speed, units per second, at which a grounded pose is sampled (a stalled kart may be stuck). */
+        private static readonly SAFE_GROUND_MIN_SPEED;
+        /** Height, units, the sampled respawn point is lifted above the road along world up. */
+        private static readonly SAFE_GROUND_RESPAWN_LIFT;
         /** Name of the driver model node that carries the driver's Animator, from the Unity inspector. */
         private driverModelName;
         /** Top speed on the ground, units per second, from the Unity inspector. */
@@ -25008,10 +25528,24 @@ declare namespace TOOLKIT {
         private kartEffects;
         /** Add the kart and driver sounds. */
         private kartAudio;
+        /** Follow rate of the chase camera's rotation, per second (StandardKartCamera `followRate`), from the Unity inspector. */
+        private cameraFollowRate;
+        /** Follow rate while anti-gravity is latched, per second; 0 means use `cameraFollowRate`. */
+        private antiGravityCameraFollowRate;
+        /** Respawn at the last checkpoint passed when the scene has a `LapCheckPoints` root. */
+        private respawnAtCheckpoints;
+        /** Respawn at the last safe grounded pose when no checkpoints set the respawn point. */
+        private respawnAtLastGround;
         /** The kart this component drives; null until `start()` builds it. */
         private kart;
         /** The node carrying the chase camera component, or null without a chase camera. */
         private chaseRigNode;
+        /** The chase camera this component drives, or null without one. */
+        private chaseCameraComponent;
+        /** The lap counter built from the scene's checkpoints, or null when the scene has none. */
+        private lapCounter;
+        /** Seconds since the last safe-ground sample. */
+        private safeGroundSampleTimer;
         /** Whether the drift input was held last frame; its press is the trick input. */
         private wasDriftHeld;
         /**
@@ -25030,10 +25564,26 @@ declare namespace TOOLKIT {
          * kart's own update runs, as BtMarioKartWeb's race session does.
          */
         protected start(): void;
-        /** Hands the kart this frame's keyboard and gamepad input. */
+        /**
+         * Hands the kart this frame's keyboard and gamepad input, keeps the chase camera's follow rate in step with
+         * anti-gravity, and samples the last safe ground when no checkpoints own the respawn point.
+         */
         protected update(): void;
-        /** Releases the chase camera rig this component created; the kit components go with the racer node. */
+        /**
+         * Releases the chase camera rig this component created; the kit components (the lap counter included) go with
+         * the racer node.
+         */
         protected destroy(): void;
+        /**
+         * The kart this component drives.
+         * @returns The StandardKartController built in `start()`, or null before it runs.
+         */
+        getKart(): TOOLKIT.StandardKartController;
+        /**
+         * The lap counter built from the scene's `LapCheckPoints`.
+         * @returns The KartLapCounter, or null when the scene has no checkpoints or `respawnAtCheckpoints` is off.
+         */
+        getLapCounter(): TOOLKIT.KartLapCounter;
         /** Turns on the toolkit's keyboard, mouse and gamepad state once; the exported page does not. */
         private enableUserInput;
         /**
@@ -25047,8 +25597,33 @@ declare namespace TOOLKIT {
          */
         private attachChaseCamera;
         /**
-         * Throttle in [-1, 1]: 1 while accelerate is held, -1 for the brake alone, 0 otherwise. While gliding only the
-         * gamepad's right trigger throttles, because the keys pitch the glider then.
+         * Gives the chase camera the anti-gravity follow rate while anti-gravity is latched and the normal rate
+         * otherwise. It writes only when the rate changes, so a rate set elsewhere between transitions is not fought.
+         */
+        private applyCameraFollowRate;
+        /**
+         * Sets the spawn pose as the first respawn point, then hands later updates to the track's checkpoints when the
+         * scene has a `LapCheckPoints` root (and `respawnAtCheckpoints` is on). Without one, `update()` samples the last
+         * safe ground instead, when `respawnAtLastGround` is on.
+         */
+        private setupRespawn;
+        /**
+         * Moves the respawn point to the kart's current pose every `SAFE_GROUND_SAMPLE_SECONDS` while that pose is safe
+         * to return to (see `isOnSafeGround`). The point is lifted `SAFE_GROUND_RESPAWN_LIFT` above the road and keeps
+         * only the kart's yaw, so a rescue never lands the kart on its side or inside the road.
+         * @param deltaSeconds Seconds since the last frame.
+         */
+        private sampleSafeGround;
+        /**
+         * Tells whether the kart's pose is a safe place to respawn: probe-grounded on upright road, moving faster than
+         * `SAFE_GROUND_MIN_SPEED`, and not anti-gravity, airborne, gliding, jump-panelling, respawning or being moved.
+         * @returns True when the current pose may become the respawn point.
+         */
+        private isOnSafeGround;
+        /**
+         * Throttle in [-1, 1]: 1 while accelerate is held (W / Up / right trigger, on the ground and in the air), -1 for
+         * the brake alone on the ground, 0 otherwise. The brake does nothing while gliding; the glider pitches with its
+         * own keys (I / K), so accelerate never shares a key with the pitch.
          * @param gliding Whether the kart is gliding this frame.
          * @returns The throttle for `drive()`.
          */
@@ -25059,11 +25634,25 @@ declare namespace TOOLKIT {
          */
         private static readSteering;
         /**
-         * The glider pitch, airplane style: the brake keys or a pulled-back stick put the nose up, the accelerate keys
-         * or a pushed stick put it down.
+         * The glider pitch: the left stick wins whenever it is off centre, otherwise the I / K keys decide. There is no
+         * latch — a key counts on every frame it is held, including the first gliding one (BtMarioKartWeb's
+         * `combineGliderPitch`).
          * @returns +1 nose up, -1 nose down, 0 neutral.
          */
         private static readGliderPitch;
+        /**
+         * The glider pitch from its own keys: I puts the nose up, K puts it down.
+         * @returns +1 nose up, -1 nose down, 0 when neither or both are held.
+         */
+        private static readGliderPitchKeys;
+        /**
+         * The glider pitch from the gamepad's left stick, airplane style: pulled back puts the nose up, pushed forward
+         * puts it down, and anything inside `GLIDER_PITCH_STICK_THRESHOLD` is centred. Read from the pad's own stick, not
+         * `InputController.GetUserInput(UserInputAxis.Vertical)`: that axis falls back to the keyboard's W / Up when the
+         * stick is centred, so accelerating through a glide would arrive as a stick push and drop the nose.
+         * @returns +1 nose up, -1 nose down, 0 when centred or when no gamepad is connected.
+         */
+        private static readGliderPitchStick;
         /** @returns True while W / Up or the right trigger is held. */
         private static isAccelerateHeld;
         /** @returns True while S / Down, gamepad B or the left trigger is held. */
