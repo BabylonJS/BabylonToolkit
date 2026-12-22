@@ -1,6 +1,6 @@
 # Babylon Toolkit
 
-The <a target="_blank" href="https://www.babylontoolkit.com">Babylon Toolkit</a> provides modern game engine mechanics with a familiar Unity like scripting system to fast track native web game development using BabylonJS.
+The <a target="_blank" href="https://www.babylontoolkit.com">Babylon Toolkit</a> provides modern game engine mechanics with a familiar component-based scripting system to fast track native web game development using BabylonJS.
 
 
 # API Reference
@@ -63,7 +63,7 @@ Or in web applications:
 ```
 
 
-# Entity Component System
+# Script Components
 
 The **Toolkit Script Component** is the foundation of the babylon toolkit extended framework. It was modeled after Unity's MonoBehavior class:
 ```typescript

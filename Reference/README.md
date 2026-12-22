@@ -1,6 +1,6 @@
 # Babylon Toolkit API Reference
 
-A comprehensive API reference for the Babylon Toolkit library - a powerful extension framework for Babylon.js that provides Unity style components and utilities for 3D web development.
+A comprehensive API reference for the Babylon Toolkit library - a powerful extension framework for Babylon.js that provides reusable script components and utilities for 3D web development.
 
 ## Overview
 
