@@ -7,7 +7,7 @@ declare namespace TOOLKIT {
     * @class SceneManager - All rights reserved (c) 2024 Mackey Kinard
     */
     class SceneManager {
-        /** Gets the toolkit framework version string (9.40.0 - R1) */
+        /** Gets the toolkit framework version string (9.40.1 - R1) */
         static get Version(): string;
         /** Gets the toolkit framework copyright notice */
         static get Copyright(): string;
@@ -15345,7 +15345,7 @@ declare namespace TOOLKIT {
          */
         private _linkController;
         /**
-         * Babylon 9.28 ShadowDepthWrapper race: _makeEffect copies the depth draw wrapper's `defines` ONCE, from
+         * Babylon ShadowDepthWrapper race (9.28 and 9.40+): _makeEffect copies the depth draw wrapper's `defines` ONCE, from
          * subMesh._getDrawWrapper(pass).defines for the pass the material's effect was last created in. When that
          * draw wrapper has no defines yet (e.g. the race camera takes over mid-load and the material recompiles
          * in the new camera's render pass), the entry keeps defines = null, PBR bindForSubMesh returns at
