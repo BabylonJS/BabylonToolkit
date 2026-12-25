@@ -7,7 +7,7 @@ declare namespace TOOLKIT {
     * @class SceneManager - All rights reserved (c) 2024 Mackey Kinard
     */
     class SceneManager {
-        /** Gets the toolkit framework version string (9.40.1 - R1) */
+        /** Gets the toolkit framework version string (9.40.11 - R1) */
         static get Version(): string;
         /** Gets the toolkit framework copyright notice */
         static get Copyright(): string;
@@ -2958,7 +2958,9 @@ declare namespace TOOLKIT {
     /**
      * Global Message Bus (Safe Post Window Message Communication). It listens and posts on the top browser window when
      * this page may reach it (see WindowManager.GetReachableTopWindow), so same-site frames share one bus; inside a frame
-     * of another site (a Discord Activity, a partner embed) it stays on this page's own window.
+     * of another site (a Discord Activity, a partner embed) it stays on this page's own window. On another page's window it
+     * stops listening when this page goes away: that window outlives this page, and a listener left on it would keep this
+     * page, with its whole scene, in memory after every reload of the frame.
      * @class GlobalMessageBus - All rights reserved (c) 2024 Mackey Kinard
      */
     class GlobalMessageBus {
@@ -2991,6 +2993,10 @@ declare namespace TOOLKIT {
          * @returns void
          */
         Dispose(): void;
+        /** Stops listening on the other page's window: this page is going away. */
+        private HandlePageHide;
+        /** Listens again when the browser brings this page back (the back button). Adding the same listener twice adds it once. */
+        private HandlePageShow;
         /** Handle window message event
          * @param event The message event to handle
          * @returns void
@@ -4265,6 +4271,16 @@ declare namespace TOOLKIT {
             url: string;
             key: string;
         };
+        /** The export folder the exporter writes in front of a level's navigation mesh file name (its Default Scene Path). */
+        private static readonly EXPORT_SCENE_FOLDER;
+        /**
+         * The URL of a level's prebaked navigation mesh. The exporter names the file from the export root ("scenes/level1.nav.bin")
+         * and writes it beside the level, so it is fetched from wherever the level itself was loaded, whatever page the game runs on.
+         * @param loadingRoot The level's root URL (the folder its glTF was loaded from), or "/" when it has none.
+         * @param prebaked The exported `navigation.prebaked` path.
+         * @returns The URL to fetch. Absolute URLs, paths outside the export's scene folder and a level without a root are returned unchanged.
+         */
+        static NavigationMeshUrl(loadingRoot: string, prebaked: string): string;
         static IsScreenSpaceDecalPrimitive(materials: any[], primitive: any): boolean;
         /**
          * The glTF material the loader reads properties from. A generated Shader Graph class drives its surface - clearcoat,
@@ -43096,6 +43112,8 @@ declare namespace TOOLKIT {
         private static AUDIO_ENGINE_V2;
         /** The engine creation in flight, so concurrent first calls share one engine (and one AudioContext). */
         private static AUDIO_ENGINE_V2_PENDING;
+        /** The last state each audio engine announced to its sounds (see `HoldsPlaybackRate`). */
+        private static readonly AnnouncedEngineStates;
         /** The master volume the game set, from 0 to 1. Kept while muted, so unmuting restores it. */
         private static MasterVolume;
         /** True while every toolkit output is muted. */
@@ -43142,6 +43160,7 @@ declare namespace TOOLKIT {
         private _bypassreverbzones;
         private _bypasslistenereffects;
         private _initializedReadyInstance;
+        private _heldPlaybackRate;
         private _isAudioPlaying;
         private _isAudioPaused;
         private _isAudioSpatial;
@@ -43270,8 +43289,9 @@ declare namespace TOOLKIT {
          */
         getPitch(): number;
         /**
-         * Sets the sound track pitch value
-         * @param rate the audio playback rate
+         * Sets the sound track pitch value. While the audio engine is not running (before the first tap or key), the value is
+         * held and written once it runs; `getPitch` returns it at once.
+         * @param value the audio playback rate
          */
         setPitch(value: number): void;
         /**
@@ -43294,10 +43314,13 @@ declare namespace TOOLKIT {
          */
         getPlaybackSpeed(): number;
         /**
-         * Sets the sound track playback speed
+         * Sets the sound track playback speed. While the audio engine is not running (before the first tap or key), the value
+         * is held and written once it runs; `getPlaybackSpeed` returns it at once.
          * @param rate the audio playback rate
          */
         setPlaybackSpeed(rate: number): void;
+        /** Writes the held pitch once the audio engine runs. Runs every frame and before each start. */
+        private applyHeldPlaybackRate;
         /**
          * Sets Unity's rolloff mode: "logarithmic", "linear" or "custom" (the legacy Web Audio names map to the nearest
          * Unity mode: "inverse" / "exponential" => logarithmic). The runtime computes the curve itself (G-a).
@@ -43384,6 +43407,21 @@ declare namespace TOOLKIT {
         static SetAudioOptions(options: BABYLON.IWebAudioEngineOptions): void;
         /** Gets The Current Audo Engine V2 */
         static GetAudioEngine(): Promise<BABYLON.AudioEngineV2>;
+        /**
+         * Whether a sound's playback rate must wait for its audio engine. A looping sound played before the engine runs is
+         * started by Babylon later, when the engine announces "running". Babylon then sets the rate directly, and Web Audio
+         * throws if a ramp is already scheduled on it ("setValueAtTime overlaps setValueCurveAtTime"), which every rate write
+         * schedules. The error also stops every other waiting sound from starting. The engine reports "running" slightly
+         * before it announces it, so both are checked.
+         * @param sound The sound whose rate is about to be written.
+         * @returns True while the rate must be held.
+         */
+        private static HoldsPlaybackRate;
+        /**
+         * Remembers each state an audio engine announces to its sounds, from the first call on.
+         * @param engine The engine to follow.
+         */
+        private static FollowEngineState;
         /** Unlocks The Legacy Audio Engine */
         static UnlockLegacyAudio(): void;
         /** Unlocks The Current Audio Engine */
