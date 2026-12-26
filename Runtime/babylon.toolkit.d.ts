@@ -7,7 +7,7 @@ declare namespace TOOLKIT {
     * @class SceneManager - All rights reserved (c) 2024 Mackey Kinard
     */
     class SceneManager {
-        /** Gets the toolkit framework version string (9.40.11 - R1) */
+        /** Gets the toolkit framework version string (9.40.100 - R1) */
         static get Version(): string;
         /** Gets the toolkit framework copyright notice */
         static get Copyright(): string;
@@ -218,7 +218,9 @@ declare namespace TOOLKIT {
         /** Sets the auxiliary data string in the scene metadata */
         static SetAuxiliaryData(scene: BABYLON.Scene, data: string): void;
         private static _EventBus;
-        /** Default global event message bus
+        /** Default global event message bus. Messages stay on this page: they are posted to and heard on its own window only.
+         * Another page takes part only after LinkWindow, which sends it one copy of every message posted here. Messages are
+         * accepted from this page, from a linked page at its linked origin, and from other pages of the same site.
          * @example
          * // Handle myevent message
          * TOOLKIT.SceneManager.EventBus.OnMessage("myevent", (data:string) => {
@@ -227,6 +229,9 @@ declare namespace TOOLKIT {
          *
          * // Post myevent message
          * TOOLKIT.SceneManager.EventBus.PostMessage("myevent", "Hello World!");
+         *
+         * // Also exchange messages with the page that hosts this game on another site (it links back the same way)
+         * TOOLKIT.SceneManager.EventBus.LinkWindow(window.parent, "https://the-site.example");
         */
         static get EventBus(): TOOLKIT.GlobalMessageBus;
         /** Gets the babylon toolkit playground default project script bundle cdn address
@@ -2955,27 +2960,55 @@ declare namespace TOOLKIT {
         Dispose(): void;
         private ListenerDictionary;
     }
+    /** Another page's window the message bus also talks to, and the only origin it is trusted at. */
+    interface ILinkedMessageWindow {
+        /** The other page's window. */
+        window: Window;
+        /** The origin messages are addressed to and accepted from. */
+        origin: string;
+    }
     /**
-     * Global Message Bus (Safe Post Window Message Communication). It listens and posts on the top browser window when
-     * this page may reach it (see WindowManager.GetReachableTopWindow), so same-site frames share one bus; inside a frame
-     * of another site (a Discord Activity, a partner embed) it stays on this page's own window. On another page's window it
-     * stops listening when this page goes away: that window outlives this page, and a listener left on it would keep this
-     * page, with its whole scene, in memory after every reload of the frame.
+     * Global Message Bus (Safe Post Window Message Communication). It listens and posts on this page's own window only, so
+     * a page that frames the game neither carries nor hears its messages. Another page takes part only after LinkWindow:
+     * it then gets one copy of every message posted here, addressed to its linked origin. A received message is delivered
+     * when it comes from this page, from a linked page at its linked origin, or from another page of the same site, and it
+     * is never posted again.
+     * @example
+     * // Talk with the page that hosts this game (the same site)
+     * const hostWindow = TOOLKIT.WindowManager.GetGameHostWindow();
+     * if (hostWindow != null) TOOLKIT.SceneManager.EventBus.LinkWindow(hostWindow);
      * @class GlobalMessageBus - All rights reserved (c) 2024 Mackey Kinard
      */
     class GlobalMessageBus {
         constructor();
+        /**
+         * Also exchanges messages with another page: the page that hosts this game, or a game frame this page hosts.
+         * Linking the same window again only updates its origin.
+         * @param otherWindow The other page's window.
+         * @param origin The other page's origin; this page's own origin when left out.
+         * @returns void
+         * @example
+         * // The game and the page that hosts it are on different sites: link by hand on both sides
+         * TOOLKIT.SceneManager.EventBus.LinkWindow(window.parent, "https://the-site.example");
+         */
+        LinkWindow(otherWindow: Window, origin?: string): void;
+        /**
+         * Stops exchanging messages with a linked page.
+         * @param otherWindow The window given to LinkWindow.
+         * @returns void
+         */
+        UnlinkWindow(otherWindow: Window): void;
         /** Handle event bus message
          * @param message The message to handle
          * @param handler The handler; it receives the message data and the window MessageEvent (for an origin check)
          * @returns void
          */
         OnMessage<T>(message: string, handler: (data: T, event?: MessageEvent) => void): void;
-        /** Post event bus message
+        /** Post event bus message to this page, and one copy to every linked page
          * @param message The message to post
          * @param data The data to post
-         * @param target The target to post
-         * @param transfer The transfer to post
+         * @param target The target origin of this page's own delivery (linked pages always use their linked origin)
+         * @param transfer The objects to transfer to this page's own delivery (linked pages get a copy)
          * @returns void
          */
         PostMessage(message: string, data?: any, target?: string, transfer?: Transferable[] | undefined): void;
@@ -2989,14 +3022,20 @@ declare namespace TOOLKIT {
          * @returns void
          */
         ResetHandlers(): void;
-        /** Dispose the global message bus
+        /** Dispose the global message bus: its window listener, its handlers and its links
          * @returns void
          */
         Dispose(): void;
-        /** Stops listening on the other page's window: this page is going away. */
-        private HandlePageHide;
-        /** Listens again when the browser brings this page back (the back button). Adding the same listener twice adds it once. */
-        private HandlePageShow;
+        /** Posts a copy of a message to every linked page that is still open, and forgets the closed ones.
+         * @param envelope The tagged message to copy
+         * @returns void
+         */
+        private postToLinkedWindows;
+        /** Whether a message comes from this page, a linked page at its linked origin, or another page of the same site.
+         * @param event The message event to check
+         * @returns True when the message may reach the handlers
+         */
+        private isTrustedMessage;
         /** Handle window message event
          * @param event The message event to handle
          * @returns void
@@ -3010,8 +3049,8 @@ declare namespace TOOLKIT {
          */
         private OnDispatchMessage;
         private ListenerDictionary;
-        /** The window this bus listens and posts on: the reachable top window, chosen once at construction. */
-        private messageWindow;
+        /** The other pages this bus exchanges messages with (see LinkWindow). */
+        private linkedWindows;
     }
     /**
      * Prefab Object Pool
@@ -36840,14 +36879,17 @@ declare namespace TOOLKIT {
         /**  Gets the names query string from page url. */
         static GetQueryStringParam(name: string, url: string): string;
         /**
-         * The top browser window when this page may reach it, otherwise this page's own window. A page framed by the same
-         * site (a website, a same-site preview frame) gets the top window. A page framed by another site (a Discord
-         * Activity inside discord.com, an embed on a partner site) may not touch that site's window, and the browser
-         * throws a SecurityError on any use of it, so it gets its own window.
-         * @returns The reachable top window, this window, or null where there is no window (a worker or a server).
+         * The page that hosts this one as its game: a same-origin parent whose `window.gameWindow` is this page's frame, as
+         * the exported index.html sets it. A page that only happens to frame the game (a preview, a website) is not a host.
+         * @returns The host page's window, or null when there is none.
          */
-        static GetReachableTopWindow(): Window;
-        /** Post a safe message to the top browser window when this page may reach it, else to this page's own window (see GetReachableTopWindow) */
+        static GetGameHostWindow(): Window | null;
+        /**
+         * Posts a window message to the page that hosts this game, or to this page when there is no host (see GetGameHostWindow).
+         * @param msg The message to post.
+         * @param targetOrigin The origin the receiving page must have; this page's own origin when left out.
+         * @param localWindow True to always post to this page's own window.
+         */
         static PostWindowMessage(msg: TOOLKIT.IWindowMessage, targetOrigin?: string, localWindow?: boolean): void;
         /** Shows the default page scene loader. */
         static ShowSceneLoader(): void;
